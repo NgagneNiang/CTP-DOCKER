@@ -1,0 +1,218 @@
+# ============================================================
+# docker-stack.yml - Déploiement Docker Swarm
+# CTP Master 1 IABD - UCAD/ESP 2025-2026
+# ============================================================
+version: '3.8'
+
+networks:
+  dataops-overlay:
+    driver: overlay
+    attachable: true
+
+volumes:
+  hdfs-namenode:
+    driver: local
+  hdfs-datanode:
+    driver: local
+  spark-data:
+    driver: local
+  postgres-data:
+    driver: local
+  airflow-logs:
+    driver: local
+  airflow-dags:
+    driver: local
+  jupyter-work:
+    driver: local
+  shared-data:
+    driver: local
+
+services:
+
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - dataops-overlay
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      restart_policy:
+        condition: on-failure
+        delay: 5s
+        max_attempts: 3
+
+  namenode:
+    image: m1iabd/hadoop:latest
+    hostname: namenode
+    environment:
+      HADOOP_NODE: namenode
+    volumes:
+      - hdfs-namenode:/data/hdfs/namenode
+      - shared-data:/data
+    ports:
+      - target: 9870
+        published: 9870
+        protocol: tcp
+        mode: host
+      - target: 9000
+        published: 9000
+        protocol: tcp
+        mode: host
+    networks:
+      - dataops-overlay
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      restart_policy:
+        condition: on-failure
+
+  datanode:
+    image: m1iabd/hadoop:latest
+    environment:
+      HADOOP_NODE: datanode
+    volumes:
+      - hdfs-datanode:/data/hdfs/datanode
+    networks:
+      - dataops-overlay
+    deploy:
+      # Scalabilité : nombre de DataNodes ajustable
+      replicas: 2
+      update_config:
+        parallelism: 1
+        delay: 10s
+        order: start-first
+      restart_policy:
+        condition: on-failure
+      resources:
+        limits:
+          memory: 1G
+        reservations:
+          memory: 512M
+
+  spark-master:
+    image: m1iabd/spark:latest
+    hostname: spark-master
+    environment:
+      SPARK_MODE: master
+      SPARK_MASTER_HOST: spark-master
+    volumes:
+      - spark-data:/opt/spark/work
+      - shared-data:/data
+    ports:
+      - target: 8080
+        published: 8080
+        protocol: tcp
+        mode: ingress
+      - target: 7077
+        published: 7077
+        protocol: tcp
+        mode: ingress
+    networks:
+      - dataops-overlay
+    deploy:
+      replicas: 1
+      placement:
+        constraints:
+          - node.role == manager
+      restart_policy:
+        condition: on-failure
+
+  spark-worker:
+    image: m1iabd/spark:latest
+    environment:
+      SPARK_MODE: worker
+      SPARK_MASTER_HOST: spark-master
+      SPARK_WORKER_MEMORY: 1g
+      SPARK_WORKER_CORES: 2
+    volumes:
+      - shared-data:/data
+    networks:
+      - dataops-overlay
+    deploy:
+      # Scalabilité élastique : augmentable via `docker service scale`
+      replicas: 3
+      update_config:
+        parallelism: 2
+        delay: 10s
+        order: start-first
+      rollback_config:
+        parallelism: 1
+        delay: 5s
+      restart_policy:
+        condition: on-failure
+        delay: 10s
+        max_attempts: 5
+      resources:
+        limits:
+          memory: 1500M
+        reservations:
+          memory: 512M
+
+  airflow-webserver:
+    image: m1iabd/airflow:latest
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    command: webserver
+    volumes:
+      - airflow-dags:/opt/airflow/dags
+      - airflow-logs:/opt/airflow/logs
+      - shared-data:/data
+    ports:
+      - target: 8080
+        published: 8082
+        protocol: tcp
+        mode: ingress
+    networks:
+      - dataops-overlay
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+
+  airflow-scheduler:
+    image: m1iabd/airflow:latest
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    command: scheduler
+    volumes:
+      - airflow-dags:/opt/airflow/dags
+      - airflow-logs:/opt/airflow/logs
+      - shared-data:/data
+    networks:
+      - dataops-overlay
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+
+  jupyter:
+    image: m1iabd/jupyter:latest
+    environment:
+      SPARK_MASTER: spark://spark-master:7077
+      JUPYTER_TOKEN: iabd2026
+    volumes:
+      - jupyter-work:/home/jovyan/work
+      - shared-data:/data
+    ports:
+      - target: 8888
+        published: 8888
+        protocol: tcp
+        mode: ingress
+    networks:
+      - dataops-overlay
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
